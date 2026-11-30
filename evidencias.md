@@ -948,3 +948,68 @@ spec:
   - `danilusilva-agenda-dev`: **Synced** e **Healthy**.
   - `danilusilva-agenda-prod`: **Synced**, mas **Degraded**. Os pods ficaram `Pending` com `0/1 nodes are available: 1 Too many pods` (nó do cluster no limite).
   - Promoção feita pelo PR #1 (merge `0421a46`) e rollback pelo Git (revert `41d7ded`).
+
+## 12 — Desafio final: Plantão de incidentes
+
+### 12.1 — CH-01, prontidão da API
+
+- Inspecionei o Deployment `plantao-api`.
+- O probe estava configurado para `httpGet /saude` na porta `8080`, mas o container nginx não oferece essa resposta.
+- Alterei o probe para `tcpSocket` na porta `8080` e reduzi o `requests.memory` do container para `32Mi`.
+- Também configurei o container para iniciar o nginx com `nginx -g "daemon off;"`, pois a imagem base executada diretamente entrava em `Completed`.
+- **Verificação:** o pod antigo da API respondeu HTTP `403` localmente na porta `8080`, confirmando que o servidor estava ativo; o `403` não é adequado para o probe HTTP, por isso usei TCP.
+- O rollout foi afetado pela saturação do nó e não foi possível confirmar o estado final do pod novo; registrarei como limitação caso ele permaneça `Pending`.
+
+### 12.2 — CH-02, Route 503
+
+- A Route `plantao-web` apontava incorretamente para o Service inexistente `plantao-web-antigo`.
+- Corrigi `spec.to.name` para `plantao-web`, mantendo o nome da Route.
+- Mantive `spec.port.targetPort: http`.
+- Antes da correção, `curl` à Route retornou `503`.
+- Depois da correção, a Route continuou retornando `503` porque o pod `plantao-web` ficou `Pending` e não criou Endpoints.
+- O motivo do `Pending` foi `0/1 nodes are available: 1 Too many pods`.
+
+### 12.3 — CH-03, fila não inicia
+
+- Inspecionei o pod `plantao-fila`; o evento final do kubelet era `secret "plantao-credenciais" not found`.
+- O Secret não existia no projeto nesta etapa, então criei `plantao-credenciais` com `oc create secret generic`.
+- O Deployment já referencia o Secret em `envFrom`.
+- Reduzi o `requests.memory` do container para `32Mi` para manter o projeto dentro da cota.
+- Reiniciei o Deployment.
+- Resultado da tentativa: o pod novo ficou `Pending` com `0/1 nodes are available: 1 Too many pods`; o Secret agora existe no projeto.
+
+### 12.4 — CH-04, cota do lote
+
+- Conferi a ResourceQuota `limite-memoria`: limite `384Mi`, uso `384Mi/384Mi`.
+- O Deployment `plantao-lote` estava com 4 réplicas configuradas e 128Mi solicitados por replica.
+- Reduzi o `requests.memory` dos containers envolvidos para `32Mi`:
+  - `plantao-api`
+  - `plantao-web`
+  - `plantao-fila`
+  - `plantao-lote`
+- Mantive 4 réplicas em `plantao-lote`.
+- Tentativa de rollout: o cluster registrou `FailedCreate` por cota excedida em alguns momentos e `FailedScheduling: 0/1 nodes are available: 1 Too many pods`.
+- Critério não atendido: não foi possível colocar todas as 4 réplicas de `plantao-lote` em execução por saturação do nó, não por aumento da cota do projeto.
+- Não alterei a cota nem recursos fora de `danilusilva-plantao`.
+
+### 12.5 — Estado atual e tentativas registradas
+
+- Configurações aplicadas:
+  - Readiness da API para `tcpSocket:8080`.
+  - Route `plantao-web` apontando para o Service `plantao-web`.
+  - Secret `plantao-credenciais` criada.
+  - Requests de memória ajustados para `32Mi`.
+  - `plantao-lote` com 4 réplicas.
+- Limitação confirmada: o nó `cluster-riopomba` está saturado com `Too many pods`; em uma checagem, havia 505 pods agendados no nó.
+- Tentativas impedidas não foram simuladas nem consideradas resolvidas.
+- Chamados resolvidos por configuração: CH-01 parcialmente; CH-02 parcialmente pela correção da Route; CH-03 Secret criada; CH-04 tentativa concluída com limitação externa.
+
+### Resultado final da última validação
+
+- O pod novo da API permaneceu `Pending` por `Too many pods`.
+- O probe foi alterado para `tcpSocket:8080`.
+- A Route `plantao-web` aponta para o Service `plantao-web` e o Deployment recebeu uma página mínima na raiz, mas os novos pods também ficaram `Pending`.
+- A URL da Route continuou retornando `503`; não foi possível alcançar o critério 200 por falta de slots no nó.
+- O Secret `plantao-credenciais` existe e está referenciado pelo Deployment `plantao-fila`.
+- O rollout da fila ficou `Pending` por `Too many pods`.
+- `plantao-lote` continua configurado com 4 réplicas e os pod requests estão em `32Mi`, mas as réplicas extras ficaram `Pending` por capacidade do nó/cota do projeto.
